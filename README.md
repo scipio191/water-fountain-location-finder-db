@@ -1,119 +1,192 @@
-# Postgres 18 Database
+# Water Fountain Location Finder: Database
 
-A PostgreSQL 18 database run with Docker Compose, with two sets of SQL/shell scripts:
+The PostgreSQL 18 database for the Water Fountain Location Finder, run with Docker Compose. It stores drinking fountain locations in Belfast, their opening hours and their current status.
 
-- **Init scripts** (`initdb/`) run **once**, the first time the container starts with an empty data volume.
-- **Startup scripts** (`startup/`) run **every time** the container starts.
+## Contents
 
-## Project layout
-
-```
-.
-├── docker-compose.yml
-├── custom-entrypoint.sh   # wrapper that runs the startup scripts
-├── initdb/                # one-time scripts
-│   └── 01-schema.sql
-└── startup/               # every-start scripts
-    └── 01-migrations.sql
-```
-
-## Requirements
-
-- Docker with the Compose plugin (`docker compose`)
+- [Quick start](#quick-start)
+- [Connection details](#connection-details)
+- [Project layout](#project-layout)
+- [Data model](#data-model)
+- [How the scripts run](#how-the-scripts-run)
+- [Common tasks](#common-tasks)
+- [Troubleshooting](#troubleshooting)
 
 ## Quick start
+
+Requires Docker with the Compose plugin.
 
 ```bash
 docker compose up -d
 docker compose logs -f db
 ```
 
-On each start you should see `startup: running ...` lines in the logs, followed by `database system is ready to accept connections`.
+On a healthy first start you'll see the `initdb` scripts run, then `database system is ready to accept connections`, then `startup: running ...` lines for each startup script. Wait for those before stopping the container.
 
 ## Connection details
 
 | Setting  | Value       |
 | -------- | ----------- |
 | Host     | `localhost` |
-| Port     | `5432`      |
+| Port     | `5433`      |
 | Database | `appdb`     |
+| Username | `postgres`  |
+| Password | `secret`    |
 
-Connection string:
+The container listens on `5432` internally, but it is published on **5433** on your machine to avoid clashing with a local Postgres install.
+
+Connection string for the backend's `.env`:
 
 ```
-postgresql://postgres:secret@localhost:5432/appdb
+DATABASE_URL=postgresql://postgres:secret@localhost:5433/appdb
 ```
 
-> Change the default password before using this anywhere other than local development.
+In pgAdmin, register a server with the values above and use `appdb` as the maintenance database. If pgAdmin runs as another container in the same compose file, use host `db` and port `5432` instead.
 
-### Connecting with pgAdmin
+> These credentials are for local development only. Change them before deploying anywhere.
 
-Register a new server with the values above. For **Maintenance database**, use `appdb` (or `postgres`).
+## Project layout
 
-- If pgAdmin runs on your machine, use host `localhost`.
-- If pgAdmin runs as a container in the same compose file, use host `db` instead.
+```
+.
+├── docker-compose.yml
+├── custom-entrypoint.sh      # runs the startup scripts on every start
+├── .gitattributes            # forces LF line endings for .sh and .sql
+├── initdb/                   # run once, on a fresh volume
+│   └── create.sql            # schema + seed data
+└── startup/                  # run on every start (searched recursively)
+    ├── views/creates/        # CREATE OR REPLACE VIEW ...
+    └── functions/creates/    # CREATE OR REPLACE FUNCTION ...
+```
 
-## How the scripts work
+## Data model
 
-### Init scripts (`initdb/`)
+Everything lives in the `fountains` schema.
 
-Mounted at `/docker-entrypoint-initdb.d`. The official Postgres image runs these only when the data directory is empty, so they execute once per fresh volume. Supported file types: `.sql`, `.sql.gz`, `.sh`. Files run in alphabetical order, so prefix them with numbers.
+**`fountains.status`** (lookup table)
 
-Use these for schema creation, roles, extensions and seed data.
+| Column   | Type    | Notes                    |
+| -------- | ------- | ------------------------ |
+| `id`     | int     | Primary key (identity)   |
+| `status` | varchar | Not null                 |
 
-### Startup scripts (`startup/`)
+Seeded values: `1` Ok, `2` Permanently Closed, `3` Under Maintenance, `4` Damaged.
 
-Mounted at `/docker-entrypoint-startup.d` and run by `custom-entrypoint.sh` once Postgres is accepting connections. Supported file types: `.sql`, `.sh`. They run in alphabetical order on every container start, including automatic restarts.
+**`fountains.details`**
 
-**These scripts must be idempotent.** Use `CREATE TABLE IF NOT EXISTS`, `CREATE OR REPLACE`, `INSERT ... ON CONFLICT DO NOTHING`, and similar patterns. A failing script (`ON_ERROR_STOP=1`) will stop the startup sequence.
+| Column          | Type    | Notes                                          |
+| --------------- | ------- | ---------------------------------------------- |
+| `id`            | int     | Primary key (identity)                         |
+| `name`          | varchar |                                                |
+| `opening_hours` | varchar | Free text, e.g. `7:30am-4:30pm`                |
+| `location`      | varchar | Coordinates as `latitude, longitude`           |
+| `address`       | varchar |                                                |
+| `status`        | int     | Foreign key to `fountains.status(id)`          |
 
-## Data persistence
+**`fountains.fountain_details`** (view)
 
-Data is stored in the named volume `pgdata`, mounted at `/var/lib/postgresql`. (Postgres 18 uses a versioned subdirectory, so the volume is mounted one level higher than in earlier versions.)
+Joins `details` to `status` so each row carries the status label.
+
+| Column          | Meaning                              |
+| --------------- | ------------------------------------ |
+| `id`            | Fountain id                          |
+| `name`          | Fountain name                        |
+| `opening_hours` | Opening hours                        |
+| `location`      | `latitude, longitude`                |
+| `address`       | Street address                       |
+| `status_id`     | Numeric status id                    |
+| `status`        | Status label (e.g. `Ok`, `Damaged`)  |
+
+```sql
+SELECT * FROM fountains.fountain_details;
+```
+
+**`fountains.update_fountain_status(p_fountain_id int, p_status_id int)`** (function)
+
+Updates a fountain's status and returns the updated row from the view. It returns no rows if the fountain id doesn't exist, and raises a foreign key error (`23503`) if the status id doesn't exist.
+
+```sql
+SELECT * FROM fountains.update_fountain_status(1, 3);
+```
+
+## Seed data
+
+The database is seeded with 11 fountains in Belfast: Ormeau Park (2), Belfast City Hall (2), CS Lewis Square, Sir Thomas and Lady Dixon Park, Woodvale Park, the Cave Hill Adventurous Playground, Musgrave Park Bowling Pavilion, the Thompson Memorial Fountain and Queen's Students' Union.
+
+The seed data was compiled from Belfast City Council documents and map listings, so treat it as a starting point rather than an authoritative record:
+
+- Statuses haven't been verified on the ground.
+- Coordinates locate the place (for parks, roughly the centre), not the fountain itself, so fountains in the same park share a coordinate.
+- Park hours are the winter schedule and change seasonally.
+
+## How the scripts run
+
+### `initdb/` (run once)
+
+Mounted at `/docker-entrypoint-initdb.d`. The official Postgres image runs these only when the data directory is empty, in alphabetical order. Use them for the schema and seed data.
+
+Changes here only take effect on a fresh volume (see [Resetting the database](#resetting-the-database)).
+
+### `startup/` (run every start)
+
+Mounted at `/docker-entrypoint-startup.d` and run by `custom-entrypoint.sh` once Postgres is accepting connections. The script finds every `.sql` and `.sh` file in any subfolder and runs them in alphabetical order of the **full path**.
+
+Rules for startup scripts:
+
+- **Make them idempotent.** They run on every boot, so use `CREATE OR REPLACE VIEW`, `CREATE OR REPLACE FUNCTION`, `IF NOT EXISTS`, and similar.
+- **A failing script stops the container** (`ON_ERROR_STOP=1`). Check `docker compose logs db` for the `ERROR:` line.
+- **Order is by path.** Prefix folders or files with numbers if one depends on another.
+- **`CREATE OR REPLACE VIEW` can't remove, rename or reorder columns**, and `CREATE OR REPLACE FUNCTION` can't change a return type. Add a `DROP ... IF EXISTS` above the create statement when you make that kind of change.
+
+Because `startup/` is re-applied on every start, you can edit a view or function and run `docker compose restart db` to pick up the change without losing data.
 
 ## Common tasks
 
 ```bash
-# Stop (keeps data)
+# Start / stop (keeps data)
+docker compose up -d
 docker compose down
-
-# Stop and delete all data (init scripts will run again next start)
-docker compose down -v
 
 # Open a psql shell
 docker compose exec db psql -U postgres -d appdb
 
-# View logs
-docker compose logs db --tail 50
+# List the view and function
+docker compose exec db psql -U postgres -d appdb -c "\dv fountains.*" -c "\df fountains.*"
 
-# Restart (startup scripts run again)
+# Re-apply the startup scripts
 docker compose restart db
 
-# Back up the database
-docker compose exec db pg_dump -U postgres appdb > backup.sql
+# Follow logs
+docker compose logs -f db
 
-# Restore from a backup
+# Back up / restore
+docker compose exec db pg_dump -U postgres appdb > backup.sql
 docker compose exec -T db psql -U postgres -d appdb < backup.sql
+```
+
+### Resetting the database
+
+This **deletes all data** and re-runs the `initdb/` scripts:
+
+```bash
+docker compose down -v
+docker compose up -d
 ```
 
 ## Troubleshooting
 
-**Cannot connect / connection timeout**
+**`ECONNREFUSED` on port 5432 from the backend**
+The container is published on 5433. Check `DATABASE_URL` uses `localhost:5433` and that the backend can find its `.env` file (`dotenv` looks in the folder the process starts from).
 
-1. Check the container is running and healthy: `docker compose ps`
-2. Check the logs: `docker compose logs db --tail 50`
-3. Test inside the container: `docker compose exec db psql -U postgres -d appdb -c "select 1"`
-4. Check whether another Postgres is already using port 5432 (`netstat -ano | findstr :5432` on Windows, `sudo lsof -i :5432` on macOS/Linux). If so, change the port mapping to `"5433:5432"` and connect on `5433`.
-5. If pgAdmin is in a container, use host `db`, not `localhost`.
+**The view or function doesn't exist**
+Check `docker compose logs db | grep startup`. You should see `startup: running ...` for each file. If not, confirm the files are under `startup/`, end in `.sql`, and that `docker compose config` shows the `custom-entrypoint.sh` entrypoint.
 
-**Init scripts did not run**
+**`\r: command not found` or similar errors in the entrypoint**
+The script has Windows (CRLF) line endings. The `.gitattributes` in this repo forces LF for `.sh` and `.sql` files. If you still see the error after pulling, re-checkout the file:
 
-They only run when the volume is empty. Run `docker compose down -v` and start again.
+```bash
+git rm --cached -r .
+git reset --hard
+```
 
-**Container exits on startup**
-
-A script in `initdb/` or `startup/` probably failed. Check `docker compose logs db` for the error.
-
-## Configuration
-
-Environment variables are set in `docker-compose.yml`:
+**Init
